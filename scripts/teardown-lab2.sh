@@ -22,6 +22,13 @@
 # Items 1-3 make destroy hang for 10+ minutes before failing. Item 2 is the one
 # that actually costs money after you think you are done.
 #
+# SCOPE (local fix, 2026-11-29): every cleanup outside Terraform is limited to
+# THIS project's domain IDs, home EFS and VPC, recorded in step 0 before the
+# destroy. The kit version deleted every EFS and every nfs-d-* security group in
+# the account, which destroyed another project's Studio home filesystem. Shared
+# resources (the sagemaker_featurestore database, /aws-glue/* log groups) are
+# only removed when nothing else uses them.
+#
 # Usage: bash scripts/teardown-lab2.sh
 # Prerequisites: AWS CLI authenticated against the lab account.
 
@@ -52,6 +59,76 @@ echo "    Region  : ${REGION}"
 echo "    Bucket  : ${BUCKET}"
 echo ""
 
+# ── 0. Scope: record what belongs to THIS project before anything is deleted ──
+# Every cleanup step below is limited to these IDs. The account can hold other
+# projects' SageMaker domains, EFS filesystems, NFS security groups and Glue
+# jobs. On 2026-11-29 the unscoped version of steps 4 and 5 deleted another
+# project's Studio home EFS (no backup) and its NFS security groups. Never
+# select by "everything of this type in the account" again.
+P="${PROJECT}-${ENVIRONMENT}"
+DOMAIN_IDS=$(aws sagemaker list-domains \
+  --query "Domains[?starts_with(DomainName, '${P}-')].DomainId" --output text 2>/dev/null | tr '\t' ' ')
+HOME_EFS=""
+for d in ${DOMAIN_IDS}; do
+  HOME_EFS="${HOME_EFS} $(aws sagemaker describe-domain --domain-id "${d}" \
+    --query HomeEfsFileSystemId --output text 2>/dev/null)"
+done
+VPC_IDS=$(aws ec2 describe-vpcs \
+  --filters "Name=tag:Project,Values=${PROJECT}" "Name=tag:Environment,Values=${ENVIRONMENT}" \
+  --query 'Vpcs[].VpcId' --output text 2>/dev/null | tr '\t' ' ')
+echo "[0/7] Scope (only these are touched outside Terraform):"
+echo "      domains : ${DOMAIN_IDS:-none}"
+echo "      home EFS: ${HOME_EFS:-none}"
+echo "      VPCs    : ${VPC_IDS:-none}"
+OTHER_DOMAINS=$(aws sagemaker list-domains \
+  --query "Domains[?!starts_with(DomainName, '${P}-')].DomainName" --output text 2>/dev/null)
+[ -n "${OTHER_DOMAINS}" ] && echo "      left alone: other domains in this account: ${OTHER_DOMAINS}"
+
+in_list () { case " $2 " in *" $1 "*) return 0 ;; esac; return 1; }
+
+# Glue ENIs left "available" by job runs, in THIS project's VPC only.
+delete_glue_enis () {
+  for v in ${VPC_IDS}; do
+    for eni in $(aws ec2 describe-network-interfaces \
+        --filters "Name=status,Values=available" "Name=vpc-id,Values=${v}" \
+        --query "NetworkInterfaces[?contains(Description, 'Glue')].NetworkInterfaceId" \
+        --output text 2>/dev/null); do
+      aws ec2 delete-network-interface --network-interface-id "${eni}" >/dev/null 2>&1 \
+        && echo "      deleted ENI ${eni}"
+    done
+  done
+}
+
+# An EFS is this project's only if it is a recorded domain's home EFS, is
+# tagged by SageMaker for one of the recorded domains, or has a mount target
+# in this project's VPC.
+efs_is_ours () {
+  in_list "$1" "${HOME_EFS}" && return 0
+  tag=$(aws efs describe-file-systems --file-system-id "$1" \
+    --query "FileSystems[0].Tags[?Key=='ManagedByAmazonSageMakerResource'].Value | [0]" --output text 2>/dev/null)
+  for d in ${DOMAIN_IDS}; do case "${tag}" in *"${d}"*) return 0 ;; esac; done
+  for v in ${VPC_IDS}; do
+    n=$(aws efs describe-mount-targets --file-system-id "$1" \
+      --query "length(MountTargets[?VpcId=='${v}'])" --output text 2>/dev/null)
+    [ "${n:-0}" != "0" ] && return 0
+  done
+  return 1
+}
+
+# NFS security groups SageMaker creates per domain: named for the domain ID,
+# or sitting in this project's VPC.
+our_nfs_sgs () {
+  for sg_vpc in $(aws ec2 describe-security-groups \
+      --query "SecurityGroups[?contains(GroupName, 'nfs-d-')].[GroupId,VpcId,GroupName]" \
+      --output text 2>/dev/null | awk '{print $1"|"$2"|"$3}'); do
+    id=${sg_vpc%%|*}; rest=${sg_vpc#*|}; vpc=${rest%%|*}; name=${rest#*|}
+    mine=0
+    in_list "${vpc}" "${VPC_IDS}" && mine=1
+    for d in ${DOMAIN_IDS}; do case "${name}" in *"${d}"*) mine=1 ;; esac; done
+    [ "${mine}" = "1" ] && echo "${id}"
+  done
+}
+
 # ── 1. Empty the versioned data bucket ─────────────────────────────────────────
 # Do this BEFORE destroy so the S3 delete does not fail with BucketNotEmpty.
 # The data bucket is kept by default: it is detached from Terraform state so
@@ -79,10 +156,24 @@ fi
 
 # ── 2. Delete the Feature Store Glue catalog database ─────────────────────────
 # Created automatically by the offline store; not in Terraform state.
-echo "[2/7] Removing Feature Store Glue catalog database"
+# sagemaker_featurestore is SHARED by every feature group in the account: drop
+# only this project's tables, and the database only if nothing else is left in it.
+echo "[2/7] Removing this project's Feature Store Glue catalog tables"
 if aws glue get-database --name sagemaker_featurestore >/dev/null 2>&1; then
-  aws glue delete-database --name sagemaker_featurestore >/dev/null 2>&1 \
-    && echo "      deleted sagemaker_featurestore"
+  FG_TABLE_PREFIX=$(echo "${P}-customer-features" | tr '-' '_')
+  for t in $(aws glue get-tables --database-name sagemaker_featurestore \
+      --query "TableList[?starts_with(Name, '${FG_TABLE_PREFIX}')].Name" --output text 2>/dev/null); do
+    aws glue delete-table --database-name sagemaker_featurestore --name "${t}" >/dev/null 2>&1 \
+      && echo "      deleted table sagemaker_featurestore.${t}"
+  done
+  left=$(aws glue get-tables --database-name sagemaker_featurestore \
+    --query 'length(TableList)' --output text 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+  if [ "${left}" = "0" ]; then
+    aws glue delete-database --name sagemaker_featurestore >/dev/null 2>&1 \
+      && echo "      deleted empty database sagemaker_featurestore"
+  else
+    echo "      kept sagemaker_featurestore: ${left} table(s) from other feature groups"
+  fi
 else
   echo "      not present"
 fi
@@ -92,14 +183,8 @@ fi
 # "available" state. They pin the private subnet and the security group, and
 # terraform destroy waits about ten minutes on each before giving up. Detached
 # interfaces are safe to delete; do it first so destroy finishes in one pass.
-echo "[2b/7] Removing orphaned Glue network interfaces"
-for eni in $(aws ec2 describe-network-interfaces \
-    --filters "Name=status,Values=available" \
-    --query "NetworkInterfaces[?contains(Description, 'Glue')].NetworkInterfaceId" \
-    --output text 2>/dev/null); do
-  aws ec2 delete-network-interface --network-interface-id "${eni}" >/dev/null 2>&1 \
-    && echo "      deleted ENI ${eni}"
-done
+echo "[2b/7] Removing orphaned Glue network interfaces (this project's VPC only)"
+delete_glue_enis
 
 # ── 3. terraform destroy ───────────────────────────────────────────────────────
 echo "[3/7] terraform destroy"
@@ -110,8 +195,12 @@ terraform -chdir="${TF_DIR}" destroy -auto-approve -input=false ${TF_DESTROY_ARG
 # ── 4. Orphaned SageMaker EFS (the one that keeps billing) ────────────────────
 # With retention_policy { home_efs_file_system = "Delete" } on the Domain this
 # finds nothing. It stays here for Domains created without it.
-echo "[4/7] Removing orphaned SageMaker Studio EFS filesystems"
+echo "[4/7] Removing this project's orphaned SageMaker Studio EFS filesystems"
 for fs in $(aws efs describe-file-systems --query 'FileSystems[*].FileSystemId' --output text 2>/dev/null); do
+  if ! efs_is_ours "${fs}"; then
+    echo "      left alone: ${fs} (not this project's domain or VPC)"
+    continue
+  fi
   for mt in $(aws efs describe-mount-targets --file-system-id "${fs}" \
                 --query 'MountTargets[*].MountTargetId' --output text 2>/dev/null); do
     aws efs delete-mount-target --mount-target-id "${mt}" >/dev/null 2>&1 \
@@ -129,18 +218,11 @@ for fs in $(aws efs describe-file-systems --query 'FileSystems[*].FileSystemId' 
 done
 
 # ── 5. Orphaned Glue ENIs and SageMaker NFS security groups ───────────────────
-echo "[5/7] Removing orphaned ENIs and SageMaker NFS security groups"
-for eni in $(aws ec2 describe-network-interfaces \
-    --filters "Name=status,Values=available" \
-    --query "NetworkInterfaces[?contains(Description, 'Glue')].NetworkInterfaceId" \
-    --output text 2>/dev/null); do
-  aws ec2 delete-network-interface --network-interface-id "${eni}" >/dev/null 2>&1 \
-    && echo "      deleted ENI ${eni}"
-done
+echo "[5/7] Removing this project's orphaned ENIs and SageMaker NFS security groups"
+delete_glue_enis
 
-for sg in $(aws ec2 describe-security-groups \
-    --query "SecurityGroups[?contains(GroupName, 'nfs-d-')].GroupId" \
-    --output text 2>/dev/null); do
+OUR_SGS=$(our_nfs_sgs)
+for sg in ${OUR_SGS}; do
   # These two reference each other, so strip rules before deleting.
   perms=$(aws ec2 describe-security-groups --group-ids "${sg}" \
             --query 'SecurityGroups[0].IpPermissions' --output json 2>/dev/null)
@@ -151,9 +233,7 @@ for sg in $(aws ec2 describe-security-groups \
   [ "${eperms}" != "[]" ] && aws ec2 revoke-security-group-egress \
     --group-id "${sg}" --ip-permissions "${eperms}" >/dev/null 2>&1
 done
-for sg in $(aws ec2 describe-security-groups \
-    --query "SecurityGroups[?contains(GroupName, 'nfs-d-')].GroupId" \
-    --output text 2>/dev/null); do
+for sg in ${OUR_SGS}; do
   aws ec2 delete-security-group --group-id "${sg}" >/dev/null 2>&1 \
     && echo "      deleted security group ${sg}"
 done
@@ -208,10 +288,17 @@ for c in ${lab2_ctx}; do
   aws sagemaker delete-context --context-name "${c##*/}" >/dev/null 2>&1 && echo "      deleted context ${c##*/}"
 done
 
-# Empty CloudWatch log groups left by Glue job and crawler runs.
-for lg in /aws-glue/crawlers /aws-glue/jobs/error /aws-glue/jobs/logs-v2 /aws-glue/jobs/output; do
-  aws logs delete-log-group --log-group-name "${lg}" >/dev/null 2>&1 && echo "      deleted log group ${lg}"
-done
+# Glue's default log groups are shared by every Glue job and crawler in the
+# account. Delete them only when no Glue jobs or crawlers remain at all.
+glue_left=$(( $(aws glue list-jobs --query 'length(JobNames)' --output text 2>/dev/null | awk '{ s += $1 } END { print s + 0 }') \
+            + $(aws glue list-crawlers --query 'length(CrawlerNames)' --output text 2>/dev/null | awk '{ s += $1 } END { print s + 0 }') ))
+if [ "${glue_left}" = "0" ]; then
+  for lg in /aws-glue/crawlers /aws-glue/jobs/error /aws-glue/jobs/logs-v2 /aws-glue/jobs/output; do
+    aws logs delete-log-group --log-group-name "${lg}" >/dev/null 2>&1 && echo "      deleted log group ${lg}"
+  done
+else
+  echo "      kept /aws-glue/* log groups: ${glue_left} other Glue job(s)/crawler(s) still use them"
+fi
 
 # ── 7. Verify nothing billable survives ───────────────────────────────────────
 echo "[7/7] Verifying teardown"
@@ -233,12 +320,22 @@ check () {
     printf "      %-22s STILL PRESENT: %s\n" "$1" "${n}"; fail=1
   fi
 }
-check "NAT gateways"      "aws ec2 describe-nat-gateways --filter Name=state,Values=available,pending --query 'length(NatGateways)' --output text"
-check "Elastic IPs"       "aws ec2 describe-addresses --query 'length(Addresses)' --output text"
-check "SageMaker domains" "aws sagemaker list-domains --query 'length(Domains)' --output text"
-check "Feature groups"    "aws sagemaker list-feature-groups --query 'length(FeatureGroupSummaries)' --output text"
-check "EFS filesystems"   "aws efs describe-file-systems --query 'length(FileSystems)' --output text"
-check "Glue jobs"         "aws glue list-jobs --query 'length(JobNames)' --output text"
+# Every check counts THIS project's resources only (tag Project, or the
+# ${P}- name prefix). Counting the whole account flagged another project's
+# domain as "STILL PRESENT" on 2026-11-29.
+our_efs_count () {
+  n=0
+  for fs in $(aws efs describe-file-systems --query 'FileSystems[*].FileSystemId' --output text) ; do
+    efs_is_ours "${fs}" && n=$((n+1))
+  done
+  echo "${n}"
+}
+check "NAT gateways"      "aws ec2 describe-nat-gateways --filter Name=state,Values=available,pending Name=tag:Project,Values=${PROJECT} --query 'length(NatGateways)' --output text"
+check "Elastic IPs"       "aws ec2 describe-addresses --filters Name=tag:Project,Values=${PROJECT} --query 'length(Addresses)' --output text"
+check "SageMaker domains" "aws sagemaker list-domains --query \"length(Domains[?starts_with(DomainName, '${P}-')])\" --output text"
+check "Feature groups"    "aws sagemaker list-feature-groups --name-contains ${P}- --query 'length(FeatureGroupSummaries)' --output text"
+check "EFS filesystems"   "our_efs_count"
+check "Glue jobs"         "aws glue list-jobs --query \"length(JobNames[?starts_with(@, '${P}-')])\" --output text"
 check "NorthStar VPCs"    "aws ec2 describe-vpcs --filters Name=tag:Project,Values=${PROJECT} --query 'length(Vpcs)' --output text"
 # Lineage contexts and artifacts are metadata: SageMaker does not bill for
 # them, and leftovers do not block the next terraform apply (re-applied with 33
@@ -258,7 +355,16 @@ info () {
 }
 info  "Lineage contexts"  "aws sagemaker list-contexts --query 'length(ContextSummaries)' --output text"
 info  "Lineage artifacts" "aws sagemaker list-artifacts --query 'length(ArtifactSummaries)' --output text"
-check "Glue databases"    "aws glue get-databases --query 'length(DatabaseList)' --output text"
+# EFS that is NOT provably this project's is never deleted, so an orphan from a
+# domain whose ID was not recorded (deleted in an earlier, interrupted run)
+# would go unseen. List the others so a person can decide; never fail on them.
+OTHER_EFS=""
+for fs in $(aws efs describe-file-systems --query 'FileSystems[*].FileSystemId' --output text 2>/dev/null); do
+  efs_is_ours "${fs}" || OTHER_EFS="${OTHER_EFS} ${fs}($(aws efs describe-file-systems --file-system-id "${fs}" \
+    --query "FileSystems[0].Tags[?Key=='ManagedByAmazonSageMakerResource'].Value | [0]" --output text 2>/dev/null | sed 's#.*/##'))"
+done
+printf "      %-22s %s\n" "Other EFS (untouched)" "${OTHER_EFS:- none}"
+check "Glue databases"    "aws glue get-databases --query \"length(DatabaseList[?Name=='$(echo "${P}" | tr '-' '_')'])\" --output text"
 
 echo ""
 if [ "${fail}" = "0" ]; then
