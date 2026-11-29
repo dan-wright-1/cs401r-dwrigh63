@@ -26,3 +26,6 @@ tfplan
 
 # Course Discord notes (classmates' names and messages): kept locally, never committed
 docs/lab_3/Discord.md
+
+# Lab 6: live-traffic holdout rows sent to the endpoint (regenerate with monitoring/build_baseline.py)
+monitoring/traffic/

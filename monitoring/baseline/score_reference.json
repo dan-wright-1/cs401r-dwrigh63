@@ -1,0 +1,17 @@
+{
+  "model_package": "northstar-churn-models/6",
+  "scored_rows": 6999,
+  "churn_alert_cutoff": 0.674448,
+  "score_decile_edges": [
+    0.081882,
+    0.172968,
+    0.259555,
+    0.340294,
+    0.41,
+    0.469587,
+    0.526373,
+    0.586472,
+    0.674448
+  ],
+  "score_mean": 0.40656
+}
