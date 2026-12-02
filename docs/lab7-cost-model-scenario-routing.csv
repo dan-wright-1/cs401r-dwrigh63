@@ -1,5 +1,0 @@
-line_item,category,usage_quantity,unit,rate_usd,monthly_cost_usd,source,assumption
-baseline_agent_routine_sessions,Third-party APIs (Bedrock),264017,sessions,0.01102,2909.46,docs/lab_3/lab3-evidence/agent-cost.csv,"Current state: routine contacts handled by the Track C agent (same figure as main cost model)"
-routing_lambda_requests,Data pipeline,264017,requests,0.0000002,0.05,docs/lab7-ratecard-lambda-requests.json,"One Lambda invocation per routine contact; Lambda request rate pulled from Price List (us-east-1)"
-routing_lambda_duration_upper_bound,Data pipeline,264017,GB-seconds,0.0000166667,4.40,none,"Upper bound: 1 GB-second per request at 128 MB. Public Lambda GB-second rate; not pulled from Price List, verify before submission"
-routing_build_labor_amortized,Human labor,80,hours,80,533.33,none,"One-time build of rule-based intent routing: 80 hr x $80 = $6,400, amortized over 12 months. Build estimate of 80 hours approved"

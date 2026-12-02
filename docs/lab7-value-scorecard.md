@@ -2,7 +2,7 @@
 
 ## 1. Metric Pyramid
 
-Two systems: **Churn prediction** (deployed) and the **customer service agent, Track C** (built and tested in Lab 3, not in production). Owners are named roles from the NorthStar stakeholder table. Thresholds tie a metric to an action.
+**Tracks:** the required system is **Churn prediction** (deployed). The second system is **Track C, the customer service agent**: built and tested in Lab 3, not deployed to production. Owners are named roles from the NorthStar stakeholder table. Thresholds tie a metric to an action.
 
 ### 1a. Churn prediction
 
@@ -27,13 +27,15 @@ Two systems: **Churn prediction** (deployed) and the **customer service agent, T
 | Offer redemption → Annual churn rate | Assumed | Retention of redeemers isn't linked to the churn label | Randomized holdout with 90-day churn label; about 1,600 per arm to detect a 4 pp churn gap at a 20% base rate, 80% power, alpha 0.05 |
 | Annual churn rate → Prevented churn revenue | Validated | Arithmetic from the case: customers × $340 | — |
 
+**Window reconciliation:** the annual churn rate is a 12-month case figure, while the churn model's label is 90 days. The annual rate is a lagging business headline, not something the model measures per customer. A campaign's effect shows up first in the 90-day holdout outcome (the offer-to-churn link above), and only rolls into the annual rate over four quarters.
+
 ### 1b. Customer service agent (Track C)
 
 | Layer | Metric | Calculation | Owner | Frequency | Decision (threshold → action) |
 |---|---|---|---|---|---|
 | Model / System | Scripted scenario pass rate | Scenarios passed ÷ scenarios run; Lab 3 eval: 18 of 18 | VP of Technology (James Wu) | Each prompt or model change | Below 100% on the regression set → block release |
 | Model / System | Cost per session | Model + runtime cost per session; Lab 3 measured $0.01102 | VP of Technology (James Wu) | Monthly | Above $0.02 → review prompt length and tool use |
-| Model Output | Escalation accuracy | Escalations that were expected ÷ expected escalations; Lab 3: 6 of 6 | VP of Customer Experience (Priya Nair) | Weekly sample of live sessions | Below 95% → tighten escalation rules |
+| Model Output | Escalation accuracy | Escalations that were expected ÷ expected escalations; Lab 3: 6 of 6 (small sample, n=6) | VP of Customer Experience (Priya Nair) | Weekly sample of live sessions | Below 95% → tighten escalation rules |
 | User Experience | Agent resolution rate | Sessions resolved without human handoff ÷ sessions; not yet measured | VP of Customer Experience (Priya Nair) | Weekly | Below 60% → review routing scope |
 | User Experience | CSAT on agent sessions | Survey score on agent-handled sessions; not yet measured | VP of Customer Experience (Priya Nair) | Monthly | Below the human-handled baseline → pull the agent from routine contacts |
 | Business Outcome | Cost per resolved contact | Platform cost of agent sessions ÷ resolved contacts | CFO (Robert Hess) | Monthly | Above the human cost per contact → redesign the agent scope |
@@ -52,12 +54,23 @@ Two systems: **Churn prediction** (deployed) and the **customer service agent, T
 
 ### 2a. Rate card (pulled 2026-12-01)
 
-| Resource | usagetype | Rate | Source file |
-|---|---|---|---|
-| SageMaker Hosting ml.t2.medium | USE1-Host:ml.t2.medium | $0.056/hr | docs/lab7-ratecard-ml-t2-medium.json |
-| SageMaker Hosting ml.m5.large | USE1-Host:ml.m5.large | $0.115/hr | docs/lab7-ratecard-ml-m5-large.json |
-| Glue ETL | USE1-ETL-DPU-Hour | $0.44/DPU-hr | docs/lab7-ratecard-glue-etl.json |
-| Feature Store writes | USE1-FeatureStore:WriteRequestUnits | $1.25 per million RU | docs/lab7-ratecard-featurestore-write.json |
+Command pattern, run with `--region us-east-1` (the endpoint location) and a `usagetype` filter (what is priced):
+
+```
+aws pricing get-products --service-code AmazonSageMaker --region us-east-1 \
+  --filters 'Type=TERM_MATCH,Field=usagetype,Value=<usagetype>' --query 'PriceList' --output json
+```
+
+Glue uses `--service-code AWSGlue` with `usagetype` `USE1-ETL-DPU-Hour`. Every row below was pulled on 2026-12-01; the returned `description` field is reproduced.
+
+| Resource | usagetype | Rate | Returned description | Source file |
+|---|---|---|---|---|
+| SageMaker Hosting ml.t2.medium | USE1-Host:ml.t2.medium | $0.056/hr | "$0.056 per Hosting ml.t2.medium hour in US East (N. Virginia)" | docs/lab7-ratecard-ml-t2-medium.json |
+| SageMaker Hosting ml.m5.large | USE1-Host:ml.m5.large | $0.115/hr | "$0.115 per Hosting ml.m5.large hour in US East (N. Virginia)" | docs/lab7-ratecard-ml-m5-large.json |
+| SageMaker Processing ml.t3.medium | USE1-Processing:ml.t3.medium | $0.05/hr | "$0.05 per Processing ml.t3.medium hour in US East (N. Virginia)" | docs/lab7-ratecard-processing-t3-medium.json |
+| Glue ETL | USE1-ETL-DPU-Hour | $0.44/DPU-hr | "$0.44 per Data Processing Unit-Hour for AWS Glue ETL job" | docs/lab7-ratecard-glue-etl.json |
+| Feature Store writes | USE1-FeatureStore:WriteRequestUnits | $1.25 per million RU | "$1.25 per million SageMaker Feature Store write request units in US East (N. Virginia)" | docs/lab7-ratecard-featurestore-write.json |
+| Feature Store reads | USE1-FeatureStore:ReadRequestUnits | $0.25 per million RU | "$0.25 per million SageMaker Feature Store read request units in US East (N. Virginia)" | docs/lab7-ratecard-featurestore-read.json |
 
 ### 2b. Cost per 1,000 churn predictions
 
@@ -82,7 +95,7 @@ Assumptions to state in the write-up: one ml.m5.large endpoint running all month
 
 ### 2c. Six-category platform cost (all three AI systems, monthly)
 
-Platform total: **$6,660.73/month**, against the $85,000/month AI platform budget. That is **7.8%** of budget. Every row is in `docs/lab7-cost-model.csv`.
+Platform total: **$6,660.78/month**, against the $85,000/month AI platform budget. That is **7.8%** of budget. Every row is in `docs/lab7-cost-model.csv`.
 
 | Category | Monthly | Stated assumption |
 |---|---|---|
@@ -91,8 +104,8 @@ Platform total: **$6,660.73/month**, against the $85,000/month AI platform budge
 | Data pipeline, storage and transfer | $463.82 | Glue ETL and crawler for all three systems (1/3 each); Feature Store reads for churn ($15.97); S3 storage is negligible ($0.0036 in Nov) |
 | Third-party APIs and services (Bedrock) | $2,909.46 | Track C agent, 264,017 sessions/month (62% of 14,000 contacts/day, all assumed handled by the agent) × $0.01102 measured per session (Lab 3). Track B: $0, not deployed |
 | Human labor | $3,200.00 | 40 hr/month × $80/hr (approved) |
-| Platform and tooling | $3.50 | CloudWatch: about 10 custom metrics × $0.30 and 5 alarms × $0.10. MLflow App is serverless ($0) |
-| **Total** | **$6,660.73** | |
+| Platform and tooling | $3.55 | CloudWatch: about 10 custom metrics × $0.30 and 5 alarms × $0.10 ($3.50). Lab 6 Evidently drift check runs daily on ml.t3.medium, about $0.05. MLflow App is serverless ($0) |
+| **Total** | **$6,660.78** | |
 
 Comparison to budget: the platform uses 7.8% of the $85,000 monthly allocation. The gap is a finding, not an error. Most of the budget is unused, which suggests the decisions that matter most are labor and agent volume, not infrastructure. Your measured November invoice was $5.13, which is well under the modeled figure because the endpoints weren't running all month.
 
@@ -110,7 +123,7 @@ Caveats: Track B is costed at $0, which understates the platform. The Bedrock pe
 | One-time build, amortized | — | 80 hr × $80 = $6,400 ÷ 12 = $533.33 |
 | **Monthly total** | **$2,909.46** | **$537.78** |
 
-**Saving:** $2,909.46 − $537.78 = **$2,371.68/month, 81.5%**. Once the build is paid off, the saving is about 99.8%, leaving $4.45/month of variable cost. Scenario rows are in `docs/lab7-cost-model-scenario-routing.csv`, kept separate so the baseline platform total still sums.
+**Saving:** $2,909.46 − $537.78 = **$2,371.68/month, 81.5%**. Once the build is paid off, the saving is about 99.8%, leaving $4.45/month of variable cost. Scenario rows are in `docs/lab7-cost-model.csv`, prefixed `scenario_routing_`. They are excluded from the baseline total: rows without that prefix sum to $6,660.78, and the scenario rows sum to $537.78 on their own.
 
 **Tradeoff (operational):**
 - **Coverage:** rules only handle intents someone has written. Anything the rules miss falls back to the agent, so the savings shrink as the fallback rate grows. The 62% is the case's estimate, not a measured share of NorthStar's traffic.
@@ -129,7 +142,7 @@ Caveats: Track B is costed at $0, which understates the platform. The Bedrock pe
 
 The platform predicts which customers are likely to leave in the next 90 days, so retention offers can reach them before they go. It was built to address the $128.5M a year NorthStar loses to churn. It also includes a customer service assistant for routine questions. Both are built and tested, and the churn system is deployed, but neither has yet been measured on live customers.
 
-#### Systems in Production
+#### Systems Status
 
 | System | Business Metric | Current Performance | vs. Target | Status |
 |---|---|---|---|---|
@@ -180,12 +193,12 @@ For comparison, published retention-offer results for subscription businesses ar
 | 4. Primary metric | Retained customers per 1,000 contacted, at 90 days, in the treated arm minus the holdout arm |
 | 5. Guardrail metrics (>=2) | (a) Offer cost per contacted customer, from the campaign ledger, must not exceed the value per retained customer times the measured lift; (b) recall gap across loyalty tiers stays within 10 percentage points (Lab 6 fairness SLO); (c) contact delivery rate stays at or above 80% |
 | 6. Attribution method | Randomized holdout inside the top 10% list: 50% receive the retention offer, 50% receive nothing |
-| 7. Counterfactual | The retention team's current manual segmentation (customers with more than 60 days since last purchase). Its churn-catch rate on this customer base hasn't been measured yet; the holdout's control arm is the no-offer group, and the manual rule is measured as a second baseline |
+| 7. Counterfactual | The retention team's current manual segmentation (customers with more than 60 days since last purchase). Its churn-catch rate is not yet measured: the labeled customer data needed to compute it was removed in the Lab 2 teardown. Planned measurement: once labels are restored, compute the share of 90-day churners the rule flags on the 3,000-customer test split and report it beside the model's Recall@10% of 0.3106. The holdout's control arm is the no-offer group, and the manual rule is a second baseline |
 | 8. Measurement window | Enrollment over 4 weeks; outcome window 90 days after each customer's contact date |
 | 9. Time to observe outcome | 90 days, matching the churn label. Engagement (contact and redemption) is reported at 30 days as interim data; no churn result is reported before day 90 |
 | 10. Confidence level (Low / Medium / High) | Medium |
 | 11. Known confounders | Holiday and seasonal purchasing; other marketing campaigns reaching the same customers; the training sample isn't a random draw from all customers; changes in price or product range during the window; customers who would have stayed anyway (a save rate alone doesn't show the offer's effect) |
-| 12. Financial conversion logic | Value per 1,000 contacted = (retention lift × 1,000 × $340 lifetime value) − (offer cost × 1,000) − allocated platform cost. Platform cost is about $6,661/month across all systems; churn's share is $249.20/month |
+| 12. Financial conversion logic | Value per 1,000 contacted = (retention lift × 1,000 × $340 lifetime value) − (offer cost × 1,000) − allocated platform cost. The whole platform costs $6,660.78/month. Churn's allocated share is $249.20/month (Section 2b), which is about $1.19 per 1,000 top-decile customers per month ($249.20 ÷ 210 thousand). That is the platform cost this system is charged in the financial conversion. |
 | 13. Metric owner and review cadence | Primary metric owner: CFO (Robert Hess). Campaign delivery and redemption: VP of Marketing (David Park). Monthly review, with a quarterly report to the CDO (Maya Chen) |
 
 ## 5. Measurement Reflection
@@ -195,7 +208,3 @@ For comparison, published retention-offer results for subscription businesses ar
 **Weakest assumption 2: recall on the training sample → recall on the live base.** The 0.3106 recall was measured on a sample that isn't a random draw from all customers. If the live base ranks differently, the list catches fewer churners than the model implies. Validating experiment: score a random sample of 2,000 live customers, wait 90 days for labels, and compute recall within each customer's top 10%. Population: the 2,000 random customers. Duration: about 105 days, including label maturity. Success criterion: recall of at least 0.25, the promotion gate, with the upper bound of the interval above the gate.
 
 **Least observed layer: Business Outcome.** Model and system performance are measured every five minutes. Business outcomes aren't measured per customer at all. What's missing is a log of offers sent, offers redeemed, and each contacted customer's churn status 90 days later, keyed to customer_id and joined to the churn label. Engineering that log means an offer-events table written when campaigns send and redeem, plus a 90-day join job. My rough estimate is three to four weeks of engineering; that is an estimate, not a measured figure.
-
-
-
-## 5. Measurement Reflection
